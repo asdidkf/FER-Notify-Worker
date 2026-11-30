@@ -1,0 +1,14 @@
+name = "fer-notify-worker"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+
+[triggers]
+crons = ["* * * * *"]   # cada minuto
+
+[vars]
+FIREBASE_PROJECT_ID = "fer-backend-4d5ba"
+# Ponlo en "true" para probar: solo escribe en logs, no envía ni marca nada.
+DRY_RUN = "false"
+
+# El secret GOOGLE_SERVICE_ACCOUNT NO va aquí; se carga con:
+#   npx wrangler secret put GOOGLE_SERVICE_ACCOUNT
