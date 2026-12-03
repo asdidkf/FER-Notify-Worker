@@ -38,7 +38,12 @@ interface FsDoc {
 }
 
 const TEMAS_VALIDOS = ['becarios', 'aspirantes'] as const;
-const MAX_POR_CORRIDA = 20; // anuncios que se envían como máximo por ejecución
+const SEGMENTOS = [
+  'becarios_prepa', 'becarios_maestria', 'becarios_uni_publica',
+  'becarios_cetys', 'becarios_udem', 'becarios_tec',
+];
+const MAX_CAMPANAS = 4;
+const MAX_POR_CORRIDA = 7; // anuncios que se envían como máximo por ejecución
 const MAX_CANDIDATOS = 200; // anuncios pendientes que se leen por ejecución
 const MAX_INTENTOS = 3; // reintentos si FCM falla
 const MAX_ANTIGUEDAD_MS = 48 * 60 * 60 * 1000; // no se notifica nada más viejo que esto
@@ -167,18 +172,19 @@ async function parchear(
   id: string,
   campos: Record<string, FsValue>,
   mascara: string[],
-  updateTime?: string
+  updateTime?: string,
+  coleccion = 'anuncios'
 ): Promise<boolean> {
   const params = new URLSearchParams();
   for (const m of mascara) params.append('updateMask.fieldPaths', m);
   if (updateTime) params.set('currentDocument.updateTime', updateTime);
-  const res = await fetch(`${firestoreBase(env)}/anuncios/${id}?${params}`, {
+  const res = await fetch(`${firestoreBase(env)}/${coleccion}/${id}?${params}`, {
     method: 'PATCH',
     headers: authHeaders(token),
     body: JSON.stringify({ fields: campos }),
   });
   if (!res.ok) {
-    console.warn(`PATCH anuncios/${id} → ${res.status}: ${await res.text()}`);
+    console.warn(`PATCH ${coleccion}/${id} → ${res.status}: ${await res.text()}`);
     return false;
   }
   return true;
@@ -195,8 +201,24 @@ interface Anuncio {
   descripcion: string;
   prioridad: string;
   audiencias: string[];
+  segmentos: string[];
   publicarEn: Date | null;
   intentos: number;
+}
+
+function lista(v?: FsValue): string[] {
+  return (v?.arrayValue?.values ?? []).flatMap((x) => (x.stringValue ? [x.stringValue] : []));
+}
+
+/** Los segmentos solo afinan a quién de 'becarios' se envía; sin segmentos van todos. */
+function temasDestino(audiencias: string[], segmentos: string[]): string[] {
+  const temas: string[] = [];
+  if (audiencias.includes('aspirantes')) temas.push('aspirantes');
+  if (audiencias.includes('becarios')) {
+    const elegidos = segmentos.filter((s) => SEGMENTOS.includes(s));
+    temas.push(...(elegidos.length ? elegidos : ['becarios']));
+  }
+  return temas;
 }
 
 function leerAnuncio(d: FsDoc): Anuncio {
@@ -208,9 +230,8 @@ function leerAnuncio(d: FsDoc): Anuncio {
     resumen: f.resumen?.stringValue ?? '',
     descripcion: f.descripcion?.stringValue ?? '',
     prioridad: f.prioridad?.stringValue ?? 'normal',
-    audiencias: (f.audiencias?.arrayValue?.values ?? []).flatMap((v) =>
-      v.stringValue ? [v.stringValue] : []
-    ),
+    audiencias: lista(f.audiencias),
+    segmentos: lista(f.segmentos),
     publicarEn: ts ? new Date(ts) : null,
     intentos: Number(f.notificacionIntentos?.integerValue ?? 0),
   };
@@ -221,30 +242,128 @@ function recortar(texto: string, max: number): string {
   return limpio.length > max ? `${limpio.slice(0, max - 1)}…` : limpio;
 }
 
-async function enviarPush(env: Env, token: string, a: Anuncio, temas: string[]): Promise<void> {
-  // Con 2 audiencias se usa una condición: un dispositivo suscrito a ambos temas
-  // recibe una sola notificación (no dos).
-  const destino =
-    temas.length === 1
-      ? { topic: temas[0] }
-      : { condition: temas.map((t) => `'${t}' in topics`).join(' || ') };
+type Mensaje = Pick<Anuncio, 'id' | 'titulo' | 'resumen' | 'descripcion' | 'prioridad'>;
 
-  const message = {
-    ...destino,
-    notification: {
-      title: recortar(a.prioridad === 'urgente' ? `Urgente: ${a.titulo}` : a.titulo, 100),
-      body: recortar(a.resumen || a.descripcion, 180),
-    },
-    // Los valores de `data` deben ser strings. La app usa anuncioId para abrir el detalle.
-    data: { anuncioId: a.id, prioridad: a.prioridad },
-    android: { priority: 'HIGH' },
-  };
+async function enviarPush(env: Env, token: string, a: Mensaje, temas: string[]): Promise<void> {
+  // FCM admite máximo 5 temas por condición. Cada teléfono está en un solo tema de
+  // detalle, así que partir en grupos no duplica avisos.
+  for (let i = 0; i < temas.length; i += 5) {
+    const grupo = temas.slice(i, i + 5);
+    const destino =
+      grupo.length === 1
+        ? { topic: grupo[0] }
+        : { condition: grupo.map((t) => `'${t}' in topics`).join(' || ') };
 
-  const res = await fetch(
-    `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`,
-    { method: 'POST', headers: authHeaders(token), body: JSON.stringify({ message }) }
-  );
-  if (!res.ok) throw new Error(`FCM ${res.status}: ${await res.text()}`);
+    const message = {
+      ...destino,
+      notification: {
+        title: recortar(a.prioridad === 'urgente' ? `Urgente: ${a.titulo}` : a.titulo, 100),
+        body: recortar(a.resumen || a.descripcion, 180),
+      },
+      // Los valores de `data` deben ser strings. La app usa anuncioId para abrir el detalle.
+      data: { ...(a.id ? { anuncioId: a.id } : {}), prioridad: a.prioridad },
+      android: { priority: 'HIGH' },
+      apns: { payload: { aps: { sound: 'default' } } },
+    };
+
+    const res = await fetch(
+      `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`,
+      { method: 'POST', headers: authHeaders(token), body: JSON.stringify({ message }) }
+    );
+    if (!res.ok) throw new Error(`FCM ${res.status}: ${await res.text()}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Campañas manuales (colección `notificaciones`)
+// ---------------------------------------------------------------------------
+
+async function procesarCampanas(env: Env, now = new Date()): Promise<void> {
+  const token = await getAccessToken(env);
+  const res = await fetch(`${firestoreBase(env)}:runQuery`, {
+    method: 'POST',
+    headers: authHeaders(token),
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'notificaciones' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'estado' },
+            op: 'IN',
+            value: {
+              arrayValue: {
+                values: [{ stringValue: 'pendiente' }, { stringValue: 'programada' }],
+              },
+            },
+          },
+        },
+        limit: 100,
+      },
+    }),
+  });
+  if (!res.ok) throw new Error(`Firestore notificaciones ${res.status}: ${await res.text()}`);
+  const rows = (await res.json()) as { document?: FsDoc }[];
+  let procesadas = 0;
+
+  for (const { document: doc } of rows) {
+    if (!doc) continue;
+    if (procesadas >= MAX_CAMPANAS) break;
+    const f = doc.fields ?? {};
+    const id = doc.name.split('/').pop() as string;
+    const cuando = new Date(f.programadaPara?.timestampValue ?? f.creadoEn?.timestampValue ?? 0);
+    if (cuando.getTime() > now.getTime()) continue; // programada a futuro
+    procesadas++;
+
+    const temas = temasDestino(lista(f.audiencias), lista(f.segmentos));
+    const vieja = now.getTime() - cuando.getTime() > MAX_ANTIGUEDAD_MS;
+
+    if (env.DRY_RUN === 'true') {
+      console.log(`[DRY_RUN] campaña ${id} → ${vieja ? 'descartar' : temas.join(', ')}`);
+      continue;
+    }
+
+    const marcar = (estado: string, error: string, updateTime?: string) =>
+      parchear(
+        env,
+        token,
+        id,
+        {
+          estado: { stringValue: estado },
+          error: { stringValue: error },
+          enviadoEn: { timestampValue: now.toISOString() },
+        },
+        ['estado', 'error', 'enviadoEn'],
+        updateTime,
+        'notificaciones'
+      );
+
+    // Se reclama antes de enviar para que no salga dos veces.
+    const reclamada = await marcar(
+      vieja ? 'error' : 'enviada',
+      vieja ? 'Descartada: tenía más de 48 h.' : '',
+      doc.updateTime
+    );
+    if (!reclamada || vieja) continue;
+
+    try {
+      if (!temas.length) throw new Error('Sin temas válidos.');
+      await enviarPush(
+        env,
+        token,
+        {
+          id: f.anuncioId?.stringValue ?? '',
+          titulo: f.titulo?.stringValue ?? '',
+          resumen: f.cuerpo?.stringValue ?? '',
+          descripcion: '',
+          prioridad: 'normal',
+        },
+        temas
+      );
+      console.log(`Campaña enviada: ${id} → ${temas.join(', ')}`);
+    } catch (err) {
+      await marcar('error', err instanceof Error ? err.message : String(err));
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +419,7 @@ export async function run(env: Env, now = new Date()): Promise<{ enviados: numbe
     }
 
     // 2) Enviar. Si falla, se devuelve a "pendiente" para reintentar en el siguiente minuto.
-    const temas = a.audiencias.filter((t) => (TEMAS_VALIDOS as readonly string[]).includes(t));
+    const temas = temasDestino(a.audiencias, a.segmentos);
     try {
       await enviarPush(env, token, a, temas);
       console.log(`Push enviado: ${a.id} "${a.titulo}" → ${temas.join(', ')}`);
@@ -326,6 +445,9 @@ export async function run(env: Env, now = new Date()): Promise<{ enviados: numbe
 
 export default {
   async scheduled(_controller: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
+    ctx.waitUntil(
+      procesarCampanas(env).catch((err) => console.error('Error en campañas:', String(err)))
+    );
     ctx.waitUntil(
       run(env).then(
         (r) => {
